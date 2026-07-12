@@ -3,8 +3,11 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -14,6 +17,8 @@ type Request struct {
 	Version string
 	Headers map[string]string
 }
+
+const root = "/tmp/www"
 
 func main() {
 	ln, err := net.Listen("tcp", ":8080")
@@ -32,7 +37,7 @@ func main() {
 			log.Printf("accept %v", err)
 			continue
 		}
-		handleConn(conn)
+		go handleConn(conn)
 	}
 }
 
@@ -43,14 +48,13 @@ func handleConn(conn net.Conn) {
 	req, err := ParseRequest(r)
 	if err != nil {
 		log.Printf("parse error :%v", err)
-		fmt.Fprintf(conn, "HTTP/1.1 400 Bad Request\r\n Content-Length: 0\r\n\r\n")
+		writeResponse(conn, 400, "text/plain", []byte("Bad Request"))
 		return
 	}
-	log.Printf("%s %s %s headers=%d", req.Method, req.Path, req.Version, len(req.Headers))
-	for k, v := range req.Headers {
-		log.Printf(" %s %s", k, v)
+	if req.Method != "GET" {
+		writeResponse(conn, 405, "text/plain", []byte("Method Not Allowed"))
 	}
-	fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length:2\r\n\r\nhi")
+	serveFile(conn, req)
 }
 
 func ParseRequest(r *bufio.Reader) (*Request, error) {
@@ -100,4 +104,52 @@ func readLine(r *bufio.Reader) (string, error) {
 		return "", err
 	}
 	return strings.TrimRight(s, "\r\n"), nil
+}
+
+func serveFile(w io.Writer, req *Request) {
+	filename := strings.TrimPrefix(req.Path, "/")
+	if filename == "" || strings.Contains(filename, "/") || strings.Contains(filename, "..") {
+		writeResponse(w, 403, "text/plain", []byte("Forbidden"))
+		return
+	}
+
+	if strings.ToLower(filepath.Ext(filename)) != ".txt" {
+
+		writeResponse(w, 403, "text/plain", []byte("Forbidden"))
+		return
+	}
+
+	resolved := filepath.Join(root, filename)
+	f, err := os.Open(resolved)
+	if os.IsNotExist(err) {
+		writeResponse(w, 404, "text/plain", []byte("Not Found"))
+		return
+	}
+
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		writeResponse(w, 500, "text/plain", []byte("Internal Server Error"))
+	}
+
+	fmt.Fprintf(w, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf=8\r\bContent-Length%d\r\nConnection: close\r\n\r\n", info.Size())
+	if _, err := io.Copy(w, f); err != nil {
+		log.Printf("io.copy %v", err)
+	}
+}
+
+func writeResponse(w io.Writer, code int, contentType string, body []byte) {
+	statusText := map[int]string{
+		200: "OK",
+		400: "Bad Request",
+		403: "Forbidden",
+		404: "Not Found",
+		405: "Method Not Found",
+		500: "Internal Server Error",
+	}
+	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\n", code, statusText[code])
+	fmt.Fprintf(w, "Content-Type: %s\r\n", contentType)
+	fmt.Fprintf(w, "Content-Length: %d\r\n", len(body))
+	fmt.Fprintf(w, "Connection: close\r\n\r\n")
+	w.Write(body)
 }
